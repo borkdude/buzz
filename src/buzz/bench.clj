@@ -3,7 +3,7 @@
   over HTTP so the browser knows when it asked, and can time the whole loop:
   server work, wire, and render."
   (:require [babashka.nrepl.server :as nrepl]
-            [buzz.core :as buzz :refer [client defui observe server server!]]
+            [buzz.core :as buzz :refer [client observe server server!]]
             [clojure.string :as str]
             [org.httpkit.server :as http]))
 
@@ -37,18 +37,20 @@
 
 (defn clear! [] (reset! rows []))
 
-(buzz/defn row [{:keys [id label]}]
-  [:tr {:key id}
-   [:td.id id]
-   [:td.label label]
-   [:td [:button.rm {:on-click (fn [_] (server! (remove-row! (client id))))} "x"]]])
+(client
+  (defn row [{:keys [id label]}]
+    [:tr {:key id}
+     [:td.id id]
+     [:td.label label]
+     [:td [:button.rm {:on-click (fn [_] (server! (remove-row! (client id))))} "x"]]]))
 
-(defui table []
-  (let [items (server (observe rows-source []))
-        n     (server (count (observe rows-source [])))]
-    [:div
-     [:p.count n " rows"]
-     [:table [:tbody.rows (for [r items] (row r))]]]))
+(buzz/defn table []
+  (client
+    (let [items (server (observe rows-source []))
+          n     (server (count (observe rows-source [])))]
+      [:div
+       [:p.count n " rows"]
+       [:table [:tbody.rows (for [r items] (row r))]]])))
 
 (def ops
   {"create-100"  #(create! 100)

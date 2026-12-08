@@ -1,6 +1,6 @@
 (ns buzz.tap-viewer
   "View `tap>` values in a browser."
-  (:require [buzz.core :as buzz :refer [client defui local-state reply request server server!]]
+  (:require [buzz.core :as buzz :refer [client local-state reply request server server!]]
             [clojure.datafy :as d]
             [clojure.java.io :as io]
             [org.httpkit.server :as http]))
@@ -296,127 +296,132 @@
     (when conn (swap! values assoc conn @seen))
     out))
 
-(buzz/defn error-panel [e]
-  [:div.err
-   [:div.err-msg (:type e) ": " (:message e)]
-   (when (:cause e) [:div.err-more "caused by: " (:cause e)])
-   [:ol.err-trace
-    (map-indexed (fn [i f] [:li {:key i} f]) (:frames e))]
-   (when (pos? (:dropped e))
-     [:div.err-more (:dropped e) " more frames"])])
+(client
+  (defn error-panel [e]
+    [:div.err
+     [:div.err-msg (:type e) ": " (:message e)]
+     (when (:cause e) [:div.err-more "caused by: " (:cause e)])
+     [:ol.err-trace
+      (map-indexed (fn [i f] [:li {:key i} f]) (:frames e))]
+     (when (pos? (:dropped e))
+       [:div.err-more (:dropped e) " more frames"])]))
 
-(buzz/defn table-view [n]
-  (let [rows (filter (fn [r] (not (:extra r))) (:children n))
-        cols (:cols n)]
-    [:table.tbl
-     [:thead [:tr [:th.rk ""] (for [c cols] [:th {:key c} c])]]
-     [:tbody
-      (for [r rows]
-        [:tr {:key (:path r)}
-         [:td.rk (or (:key r) "")]
-         (for [c cols]
-           [:td {:key c}
-            (let [cell (some (fn [k] (when (= c (:key k)) k)) (:children r))]
-              (when cell [:span {:class (str "v t-" (:kind cell))} (:text cell)]))])])]]))
+(client
+  (defn table-view [n]
+    (let [rows (filter (fn [r] (not (:extra r))) (:children n))
+          cols (:cols n)]
+      [:table.tbl
+       [:thead [:tr [:th.rk ""] (for [c cols] [:th {:key c} c])]]
+       [:tbody
+        (for [r rows]
+          [:tr {:key (:path r)}
+           [:td.rk (or (:key r) "")]
+           (for [c cols]
+             [:td {:key c}
+              (let [cell (some (fn [k] (when (= c (:key k)) k)) (:children r))]
+                (when cell [:span {:class (str "v t-" (:kind cell))} (:text cell)]))])])]])))
 
 ;; A node renders its children by calling itself, so folding a branch drops the
 ;; whole subtree.
-(buzz/defn tree-node [n folded views said]
-  (let [view   (get @views (:path n))
-        err?   (and (:error n) (not= "data" view))
-        table? (and (:cols n) (= "table" view))]
-    [:div {:key (:path n)}
-     [:div {:class (if (:selected n) "row sel" "row")}
-      (if (:branch n)
-        [:button.fold {:on-click (fn [_] (swap! folded (fn [m] (assoc m (:path n)
-                                                                     (not (get m (:path n)))))))}
-         (if (get @folded (:path n)) "▸" "▾")]
-        [:span.fold "·"])
-      (when (:key n) [:span.k (:key n)])
-      (when (:class n) [:span.cls (:class n)])
-      (if (:more n)
-        [:button.more {:on-click (fn [_] (server! (show-more! (request)
-                                                             (client (:more n)))))}
-         (:text n)]
-        [:span {:class (str "v t-" (:kind n))} (:text n)])
-      (when (:error n)
-        [:button.view {:on-click (fn [_] (swap! views (fn [m] (assoc m (:path n)
-                                                                    (if (= "data" (get m (:path n)))
-                                                                      "error" "data")))))}
-         (if err? "data" "error")])
-      (when (:cols n)
-        [:button.view {:on-click (fn [_] (swap! views (fn [m] (assoc m (:path n)
-                                                                    (if (= "table" (get m (:path n)))
-                                                                      "tree" "table")))))}
-         (if table? "tree" "table")])
-      (when-not (or (= "range" (:kind n)) (= "more" (:kind n)))
-        [:button.select {:on-click (fn [_]
-                                     (server! (select! (request) (client (:path n))))
-                                     (reset! said "selected, also in @buzz.tap-viewer/selected"))}
-         "select"])
-      (when-not (or (= "range" (:kind n)) (= "more" (:kind n)))
-        [:button.copy {:on-click (^:async fn [_]
-                                   (let [edn (await (server! (reply (copy! (request) (client (:path n))))))]
-                                     (await (.catch (js/navigator.clipboard.writeText edn) (fn [_] nil)))
-                                     (reset! said (str "copied " (count edn) " characters"))))
-                       :title "copy"}
-         [:svg {:class "icon" :viewBox "0 0 24 24" :fill "none" :stroke "currentColor" :stroke-width "2"}
-          [:rect {:x "9" :y "9" :width "13" :height "13" :rx "2"}]
-          [:path {:d "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"}]]])]
-     (when err? (error-panel (:error n)))
-     (when (and (:branch n) (not (get @folded (:path n))))
-       (if table?
-         (table-view n)
-         [:div.kids (for [c (:children n)] (tree-node c folded views said))]))]))
+(client
+  (defn tree-node [n folded views said]
+    (let [view   (get @views (:path n))
+          err?   (and (:error n) (not= "data" view))
+          table? (and (:cols n) (= "table" view))]
+      [:div {:key (:path n)}
+       [:div {:class (if (:selected n) "row sel" "row")}
+        (if (:branch n)
+          [:button.fold {:on-click (fn [_] (swap! folded (fn [m] (assoc m (:path n)
+                                                                       (not (get m (:path n)))))))}
+           (if (get @folded (:path n)) "▸" "▾")]
+          [:span.fold "·"])
+        (when (:key n) [:span.k (:key n)])
+        (when (:class n) [:span.cls (:class n)])
+        (if (:more n)
+          [:button.more {:on-click (fn [_] (server! (show-more! (request)
+                                                               (client (:more n)))))}
+           (:text n)]
+          [:span {:class (str "v t-" (:kind n))} (:text n)])
+        (when (:error n)
+          [:button.view {:on-click (fn [_] (swap! views (fn [m] (assoc m (:path n)
+                                                                      (if (= "data" (get m (:path n)))
+                                                                        "error" "data")))))}
+           (if err? "data" "error")])
+        (when (:cols n)
+          [:button.view {:on-click (fn [_] (swap! views (fn [m] (assoc m (:path n)
+                                                                      (if (= "table" (get m (:path n)))
+                                                                        "tree" "table")))))}
+           (if table? "tree" "table")])
+        (when-not (or (= "range" (:kind n)) (= "more" (:kind n)))
+          [:button.select {:on-click (fn [_]
+                                       (server! (select! (request) (client (:path n))))
+                                       (reset! said "selected, also in @buzz.tap-viewer/selected"))}
+           "select"])
+        (when-not (or (= "range" (:kind n)) (= "more" (:kind n)))
+          [:button.copy {:on-click (^:async fn [_]
+                                     (let [edn (await (server! (reply (copy! (request) (client (:path n))))))]
+                                       (await (.catch (js/navigator.clipboard.writeText edn) (fn [_] nil)))
+                                       (reset! said (str "copied " (count edn) " characters"))))
+                         :title "copy"}
+           [:svg {:class "icon" :viewBox "0 0 24 24" :fill "none" :stroke "currentColor" :stroke-width "2"}
+            [:rect {:x "9" :y "9" :width "13" :height "13" :rx "2"}]
+            [:path {:d "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"}]]])]
+       (when err? (error-panel (:error n)))
+       (when (and (:branch n) (not (get @folded (:path n))))
+         (if table?
+           (table-view n)
+           [:div.kids (for [c (:children n)] (tree-node c folded views said))]))])))
 
-(buzz/defn entry-item [e open folded views said]
-  [:li {:key (:id e)}
-   [:div.head
-    [:button.toggle {:on-click (fn [_] (swap! open (fn [m] (assoc m (:id e)
-                                                                  (not (get m (:id e)))))))}
-     (if (get @open (:id e)) "−" "+")]
-    [:span.time (:at e)]
-    [:code.preview (:preview e)]
-    [:button.select {:on-click (fn [_]
-                                 (server! (select! (request) (client (:id e))))
-                                 (reset! said "selected, also in @buzz.tap-viewer/selected"))}
-     "select"]
-    [:button.copy {:on-click (^:async fn [_]
-                               (let [edn (await (server! (reply (copy! (request) (client (:id e))))))]
-                                 (await (.catch (js/navigator.clipboard.writeText edn) (fn [_] nil)))
-                                 (reset! said (str "copied " (count edn) " characters"))))
-                   :title "copy"}
-     [:svg {:class "icon" :viewBox "0 0 24 24" :fill "none" :stroke "currentColor" :stroke-width "2"}
-          [:rect {:x "9" :y "9" :width "13" :height "13" :rx "2"}]
-          [:path {:d "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"}]]]]
-   (when (get @open (:id e))
-     [:div.tree (tree-node (:tree e) folded views said)])])
+(client
+  (defn entry-item [e open folded views said]
+    [:li {:key (:id e)}
+     [:div.head
+      [:button.toggle {:on-click (fn [_] (swap! open (fn [m] (assoc m (:id e)
+                                                                    (not (get m (:id e)))))))}
+       (if (get @open (:id e)) "−" "+")]
+      [:span.time (:at e)]
+      [:code.preview (:preview e)]
+      [:button.select {:on-click (fn [_]
+                                   (server! (select! (request) (client (:id e))))
+                                   (reset! said "selected, also in @buzz.tap-viewer/selected"))}
+       "select"]
+      [:button.copy {:on-click (^:async fn [_]
+                                 (let [edn (await (server! (reply (copy! (request) (client (:id e))))))]
+                                   (await (.catch (js/navigator.clipboard.writeText edn) (fn [_] nil)))
+                                   (reset! said (str "copied " (count edn) " characters"))))
+                     :title "copy"}
+       [:svg {:class "icon" :viewBox "0 0 24 24" :fill "none" :stroke "currentColor" :stroke-width "2"}
+            [:rect {:x "9" :y "9" :width "13" :height "13" :rx "2"}]
+            [:path {:d "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"}]]]]
+     (when (get @open (:id e))
+       [:div.tree (tree-node (:tree e) folded views said)])]))
 
-(defui viewer []
-  (let [items  (server (shown (buzz/connection (request))
-                              (buzz/observe taps [])
-                              (buzz/observe folds [(buzz/connection (request))])
-                              (buzz/observe picks [])))
-        open   (local-state {})
-        folded (local-state {})
-        views  (local-state {})
-        said   (local-state nil)]
-    [:div
-     [:h1 "taps"]
-     [:p.hint "server taps, newest first. "
-      [:code "(tap> :hello)"] " from a repl, or press one of these:"]
-     [:p.samples
-      (for [s (server (mapv first samples))]
-        [:button {:key s :on-click (fn [_] (server! (tap-sample! (client s))))} s])
-      [:button.clear {:on-click (fn [_] (server! (clear!)))} "clear"]]
-     [:p.eval
-      [:input.expr {:placeholder "Type an expression, e.g. (count %), and press Enter. % is your selection."
-                    :on-key-down (^:async fn [e]
-                                   (when (= "Enter" (.-key e))
-                                     (reset! said (await (server! (reply (eval! (client (.. e -target -value)))))))))}]]
-     [:p.said (or @said "")]
-     [:ul.entries (for [e items] (entry-item e open folded views said))]
-     [:p.credit [:a {:href "https://github.com/borkdude/buzz"} "Made with Buzz"]]]))
+(buzz/defn viewer []
+  (client
+    (let [items  (server (shown (buzz/connection (request))
+                                (buzz/observe taps [])
+                                (buzz/observe folds [(buzz/connection (request))])
+                                (buzz/observe picks [])))
+          open   (local-state {})
+          folded (local-state {})
+          views  (local-state {})
+          said   (local-state nil)]
+      [:div
+       [:h1 "taps"]
+       [:p.hint "server taps, newest first. "
+        [:code "(tap> :hello)"] " from a repl, or press one of these:"]
+       [:p.samples
+        (for [s (server (mapv first samples))]
+          [:button {:key s :on-click (fn [_] (server! (tap-sample! (client s))))} s])
+        [:button.clear {:on-click (fn [_] (server! (clear!)))} "clear"]]
+       [:p.eval
+        [:input.expr {:placeholder "Type an expression, e.g. (count %), and press Enter. % is your selection."
+                      :on-key-down (^:async fn [e]
+                                     (when (= "Enter" (.-key e))
+                                       (reset! said (await (server! (reply (eval! (client (.. e -target -value)))))))))}]]
+       [:p.said (or @said "")]
+       [:ul.entries (for [e items] (entry-item e open folded views said))]
+       [:p.credit [:a {:href "https://github.com/borkdude/buzz"} "Made with Buzz"]]])))
 
 ;; From the classpath rather than the working directory, so the viewer also
 ;; serves its page when pulled into another project as a git dep.

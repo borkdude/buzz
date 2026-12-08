@@ -2,10 +2,11 @@
 
 > **Warning:** Buzz is experimental. Expect API changes. Use it for experiments, not production applications.
 
-Use Buzz to build interactive web applications in Clojure. Define a component's
-HTML, browser interactions, and server calls together. Read server values with
-`server` and change them with `server!`. Pages update automatically when the
-server state they observe changes.
+Use Buzz to build interactive web applications in Clojure. Write a component
+as a server function that returns Hiccup. Mark the part that runs in the
+browser with `client`. Inside it, read server values and change them with
+`server!`. Pages update automatically when the server state they observe
+changes.
 
 [Squint](https://github.com/squint-cljs/squint) compiles your browser code to
 JavaScript. [Reagami](https://github.com/borkdude/reagami) renders your Hiccup.
@@ -42,20 +43,21 @@ Create `src/counter.clj`:
 
 ```clojure
 (ns counter
-  (:require [buzz.core :as buzz :refer [client defui local-state observe server server!]]
+  (:require [buzz.core :as buzz :refer [client local-state observe server!]]
             [org.httpkit.server :as http]))
 
 (defonce clicks (atom 0))
 
 (def counter-source (buzz/atom-source clicks))
 
-(defui counter []
-  (let [n    (server (observe counter-source []))
-        step (local-state 1)]
-    [:div
-     [:p "clicked " n " times"]
-     [:button {:on-click (fn [_] (server! (swap! clicks + (client @step))))} "add"]
-     [:button {:on-click (fn [_] (swap! step inc))} (str "step " @step)]]))
+(buzz/defn counter []
+  (let [n (observe counter-source [])]
+    (client
+      (let [step (local-state 1)]
+        [:div
+         [:p "clicked " n " times"]
+         [:button {:on-click (fn [_] (server! (swap! clicks + @step)))} "add"]
+         [:button {:on-click (fn [_] (swap! step inc))} (str "step " @step)]]))))
 
 (def ui
   (buzz/handler {:title "counter"
@@ -77,19 +79,57 @@ clojure -M -m counter
 Open http://localhost:1350 in two tabs. Click **add** to update the count in
 both tabs. Click **step** to change how much the current tab adds.
 
-## Server calls and local state
+## Server and browser code
 
-Use `defui` to define a component with Hiccup and browser event handlers.
-Use these forms inside it:
+Use `buzz/defn` to define a component. The body runs on the server and
+returns Hiccup. Its arguments and locals are server values, such as a database
+connection:
 
-- `(server expr)` reads a server value. Buzz evaluates the expression again
-  when observed state changes and sends the result to the browser.
+```clojure
+(buzz/defn todo-list [conn]
+  (let [todos (all-todos conn)]
+    (client
+      [:ul (for [t todos]
+             [:li {:on-click (fn [_] (server! (toggle! conn (:id t))))}
+              (:title t)])])))
+```
+
+Use `(client ...)` in the body for the part the browser runs. Squint compiles
+it to JavaScript. Use these forms inside it:
+
+- A server local, such as `todos`, is sent to the browser as a value. Buzz
+  evaluates the component again when observed state changes and sends the new
+  value.
+- `(server expr)` does the same for an expression.
 - `(server! expr)` runs a server action, such as saving a form. Call it from
-  an event handler. It returns a JavaScript promise.
-- `(client expr)` passes a browser value to a `server!` action.
+  an event handler. It returns a JavaScript promise. The action can use the
+  server locals, such as `conn`. They stay on the server.
+- A browser local in `server!`, such as `t`, is sent with the call. `@local`
+  sends the value the atom holds. Use `(client expr)` to send any other
+  browser expression. Treat these values as user input.
 - `(local-state init)` keeps state for one instance of a component in the
   browser. Use `deref`, `reset!`, and `swap!` to read and change the atom.
   Its value persists when the component updates.
+
+A value sent to the browser must be JSON data. Buzz refuses a function or an
+atom and names the local that holds it.
+
+Call one component from another as a function. Pass a function to `:ui` to
+mount a component that takes arguments:
+
+```clojure
+(buzz/handler {:mounts [{:el "app" :ui (fn [] (todo-list conn))}]})
+```
+
+Give a `client` form in a loop a key. Buzz uses the key to find the handlers
+and the local state of each instance. Without a key, Buzz numbers the
+instances in order:
+
+```clojure
+(for [t todos]
+  ^{:key (:id t)}
+  (client [:li {:on-click (fn [_] (server! (toggle! conn (:id t))))} (:title t)]))
+```
 
 Use a `server` expression to initialize local state from a server value.
 For an initial value that requires browser code, use `host`:
@@ -108,20 +148,21 @@ response map as the second argument to set a cookie or other response headers:
 (server! (reply :ok {:headers {"Set-Cookie" "session=abc; HttpOnly; Path=/"}}))
 ```
 
-## Reuse component code
+## Reuse browser code
 
-Use `buzz/defn` to define a function for the browser and the server:
+Use `(client ...)` at the top level to define functions for the browser. The
+first render on the server calls the same functions:
 
 ```clojure
-(buzz/defn row [item]
-  [:li (:title item)])
+(client
+  (defn row [item]
+    [:li (:title item)]))
 ```
 
-Call `(row item)` inside `defui` or another `buzz/defn`. These functions can
-call themselves recursively and use `server!` for actions. Define `server` and
-`local-state` in `defui`, then pass their values as arguments. Use `host`
-where the browser and the server need different code. See
-[doc/defn.md](doc/defn.md).
+Call `(row item)` inside a `client` form. These functions can call themselves
+recursively and use `server!` for actions. Use `server` and `local-state` in
+a component, then pass their values as arguments. Use `host` where the browser
+and the server need different code. See [doc/defn.md](doc/defn.md).
 
 ## Serve components
 
@@ -134,8 +175,8 @@ application with `or`. It returns `nil` for routes it does not handle:
 ```
 
 Add an entry to `:mounts` for each component on the page. Set `:el` to the
-HTML element ID and `:ui` to the component var. Re-evaluate the var to update
-open pages:
+HTML element ID and `:ui` to the component var or a function that calls the
+component. Re-evaluate the var to update open pages:
 
 ```clojure
 :mounts [{:el "app" :ui #'todo-app}]
@@ -163,7 +204,7 @@ modules use the same prefix:
 ## Update pages when data changes
 
 Wrap an atom with `buzz/atom-source` to let pages subscribe to its changes.
-Use `buzz/observe` inside `server` to read a value at a path. Changes at that
+Use `buzz/observe` in a component to read a value at a path. Changes at that
 path update the pages that read it.
 
 ```clojure
@@ -171,18 +212,18 @@ path update the pages that read it.
 
 (def by-user (buzz/atom-source todos))
 
-(defui board []
-  [:ul (for [t (server (buzz/observe by-user [(whoami (request))]))]
+(buzz/defn board []
+  [:ul (for [t (buzz/observe by-user [(whoami (buzz/request))])]
          [:li t])])
 ```
 
 Adding a todo for Alice updates Alice's open pages. Bob's pages keep their
-current values. Each affected page runs all its `server` expressions again.
+current values. Each affected page runs its components again.
 
 Use `[]` to observe the whole atom:
 
 ```clojure
-(server (buzz/observe by-user []))
+(buzz/observe by-user [])
 ```
 
 Changes to any user's todos now update every page reading the map.
@@ -201,14 +242,14 @@ independently.
 
 ## Access requests and keep user state
 
-Use `(buzz/request)` inside `(server ...)` and `(server! ...)` to read the
-current Ring request. During the initial HTML render, this is the page
-request. Later `server` evaluations use the request that opened the event
-stream. A `server!` action uses the request that called it. All three carry
-the query string of the page, so `/les?n=3` has `n=3` in each:
+Use `(buzz/request)` in server code to read the current Ring request. During
+the initial HTML render, this is the page request. Later renders use the
+request that opened the event stream. A `server!` action uses the request that
+called it. All three carry the query string of the page, so `/les?n=3` has
+`n=3` in each:
 
 ```clojure
-(server (get-in (buzz/request) [:query-params "n"]))   ; with Ring's wrap-params
+(get-in (buzz/request) [:query-params "n"])   ; with Ring's wrap-params
 ```
 
 Keep state in application atoms. Use `(buzz/token (buzz/request))` as a key
@@ -224,12 +265,13 @@ state for one connection, as in the search field below. See
   (or (buzz/observe query-source [(buzz/connection req)]) ""))
 (defn- remember! [req q] (swap! queries assoc (buzz/connection req) q))
 
-(defui todo-app []
-  (let [todos (server (matching (my-query (buzz/request))))]
-    [:div
-     [:input {:on-input (fn [e] (server! (remember! (buzz/request)
-                                                    (client (.. e -target -value)))))}]
-     ...]))
+(buzz/defn todo-app []
+  (let [todos (matching (my-query (buzz/request)))]
+    (client
+      [:div
+       [:input {:on-input (fn [e] (server! (remember! (buzz/request)
+                                                      (client (.. e -target -value)))))}]
+       ...])))
 ```
 
 A reconnect gets a new connection ID. Use `:on-close` to remove state when
@@ -239,9 +281,18 @@ a connection closes. The callback receives the request that opened it:
 (buzz/handler {:on-close (fn [req] (swap! queries dissoc (buzz/connection req))) ...})
 ```
 
-Use Ring middleware to pass a database or other dependency to your code. Add
-it to the request and read it with `(buzz/request)`, also in a `server!`
-action inside `buzz/defn`:
+Pass a database or other dependency to a component as an argument. A
+`server!` action in the component can use it:
+
+```clojure
+(buzz/defn delete-button [db id]
+  (client
+    [:button {:on-click (fn [_] (server! (db/delete! db id)))} "delete"]))
+```
+
+A function in a top-level `client` form runs in the browser, so it takes no
+server arguments. Use Ring middleware to add the dependency to the request
+and read it with `(buzz/request)` in a `server!` action there:
 
 ```clojure
 (defn wrap-db [handler db]
@@ -249,11 +300,11 @@ action inside `buzz/defn`:
 
 (def app (wrap-db ui datasource))
 
-(buzz/defn delete-button [id]
-  [:button {:on-click (fn [_] (server! (db/delete! (:db (buzz/request)) (client id))))}
-   "delete"])
+(client
+  (defn delete-button [id]
+    [:button {:on-click (fn [_] (server! (db/delete! (:db (buzz/request)) id)))}
+     "delete"]))
 ```
-
 
 ## Customize the page
 
@@ -299,8 +350,8 @@ Call the handler with a request map to test a component without a browser.
 The `:body` holds the first render of each mount:
 
 ```clojure
-(defui les []
-  [:h1 "Les " (server (get-in (buzz/request) [:query-params "n"] "1"))])
+(buzz/defn les []
+  [:h1 "Les " (get-in (buzz/request) [:query-params "n"] "1")])
 
 (def page (buzz/handler {:mounts [{:el "app" :ui #'les}]}))
 
@@ -329,6 +380,6 @@ Run the demo with an nREPL server on port 1667:
 bb dev
 ```
 
-Re-evaluate a `defui` or `buzz/defn` in your REPL to update open pages.
+Re-evaluate a `buzz/defn` or a `client` form in your REPL to update open pages.
 Components keep their local state across code updates and reconnects when
 the number of `local-state` forms stays the same.

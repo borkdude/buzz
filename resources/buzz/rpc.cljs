@@ -11,11 +11,11 @@
 ;; The header is what makes this a request a page on another origin cannot
 ;; simply post. Anything but a handful of plain values asks for a preflight
 ;; first, and Buzz answers none, so the browser never sends the real one.
-(defn ^:async send! [id args]
+(defn ^:async send! [inst id args]
   (let [res (await (js/fetch (str "/rpc" js/location.search)
                             #js {:method "POST"
                                  :headers #js {"X-Buzz-RPC" "1"}
-                                 :body (js/JSON.stringify #js [(.-session state) id args])}))]
+                                 :body (js/JSON.stringify #js [(.-session state) inst id args])}))]
     (when-not (.-ok res)
       (let [body (await (.catch (.json res) (fn [_] nil)))]
         (throw (js/Error. (or (and body (.-error body))
@@ -33,8 +33,11 @@
 
   The failure is reported even when nobody is listening, so a dropped write is
   never silent. Attaching that to a derived promise leaves the original free for
-  the caller to catch."
-  [id args]
-  (let [p (send! id args)]
+  the caller to catch.
+
+  `inst` names the island instance whose handler this is. It is nil for a
+  handler in a client function."
+  [inst id args]
+  (let [p (send! inst id args)]
     (.catch p (fn [e] (js/console.error "buzz:" id "failed -" (.-message e))))
     p))

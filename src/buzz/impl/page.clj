@@ -45,38 +45,35 @@
   [ch msg]
   (stream/send! ch (str "data: " (json/generate-string msg) "\n\n")))
 
-;; Recompute slots after a change and suppress unchanged patches.
-(defn- slot-vals
-  "Returns the current slot values for one mount."
-  [{:keys [instance req]}]
-  (if (:request instance) ((:slots instance) req) ((:slots instance))))
+;; Render a mount for one connection. The handlers of the last render replace
+;; the ones before, so a closure lives as long as the tree it came from.
+(defn- render-mount
+  "Returns the tree of one mount as JSON-ready data."
+  [{:keys [spec handlers islands]} req]
+  (binding [parts/*request* req
+            parts/*seen* (::seen spec)]
+    (let [ui (:ui spec)
+          {:keys [tree] :as wired} (parts/wire ((if (var? ui) @ui ui)))]
+      (reset! handlers (:handlers wired))
+      (reset! islands (:islands wired))
+      tree)))
 
-(defn- patch! [ch {:keys [instance sent] :as mount}]
-  (let [vals (slot-vals mount)]
-    (when (not= vals @sent)
-      (reset! sent vals)
-      (event! ch ["patch" (:id instance) vals]))))
+(defn- patch! [ch {:keys [el sent] :as mount} req]
+  (let [tree (render-mount mount req)]
+    (when (not= tree @sent)
+      (reset! sent tree)
+      (event! ch ["patch" el tree]))))
 
-;; Cache one component instance per revision.
-(defn- shared-instance [ui]
-  (let [cache (atom nil)]
-    (fn []
-      (let [rev @parts/revision c @cache]
-        (if (and c (= rev (:rev c)))
-          (:inst c)
-          (:inst (reset! cache {:rev rev :inst (if (var? ui) ((deref ui)) (ui))})))))))
-
-(defn- build [{:keys [el] :as spec} req]
-  {:el el :spec spec :sent (atom ::none) :req req
-   :instance ((::instance spec))})
+(defn- build [{:keys [el] :as spec}]
+  {:el el :spec spec :sent (atom ::none) :handlers (atom {}) :islands (atom #{})})
 
 ;; Retain subscriptions after a failed render so later changes can retry it.
-(defn- render-session! [{:keys [index]} session {:keys [ch mounted]} render!]
+(defn- render-session! [{:keys [index]} session {:keys [ch mounted req]} render!]
   (let [ok (volatile! true)
         reads (atom #{})]
     (binding [hub/*tracking* {:reads reads :index index :session session}]
       (doseq [m mounted]
-        (try (render! ch m)
+        (try (render! ch m req)
              (catch Throwable e
                (vreset! ok false)
                (println "buzz: render failed for" session "-" (ex-message e))))))
@@ -161,14 +158,14 @@
             (signal! lane)
             @p))))))
 
-(defn- mount! [ch {:keys [el instance sent] :as m}]
-  (let [vals (slot-vals m)]
-    (reset! sent vals)
-    (event! ch ["mount" (:id instance) el vals])))
+(defn- mount! [ch {:keys [el sent] :as m} req]
+  (let [tree (render-mount m req)]
+    (reset! sent tree)
+    (event! ch ["mount" el tree])))
 
 (defn- open-stream [{:keys [registry index] :as entry} session ch req mounts token interval
                     on-close]
-  (let [mounted (mapv #(build % req) mounts)
+  (let [mounted (mapv build mounts)
         conn    {:ch ch :mounted mounted :owner token :req req}
         lane    (new-lane)]
     ;; Register before sending the session ID or rendering.
@@ -210,20 +207,28 @@
    :headers {"Content-Type" "application/json"}
    :body (json/generate-string body)})
 
+;; A handler in an island is a closure of this connection's last render. A
+;; handler in a client function is shared, and reachable only through an island
+;; this connection rendered.
+(defn- find-handler [conn inst id]
+  (if inst
+    (some #(get-in @(:handlers %) [inst id]) (:mounted conn))
+    (let [islands (parts/all-islands)
+          ids     (mapcat (comp deref :islands) (:mounted conn))]
+      (get (parts/handlers-for (mapcat #(:parts (get islands %)) ids)) id))))
+
 ;; Require the RPC header, a known session, its browser token, and a registered
 ;; handler.
 (defn- rpc [{:keys [registry]} req]
-  (let [[session handler-id args] (json/parse-string (slurp (:body req)))
+  (let [[session inst handler-id args] (json/parse-string (slurp (:body req)))
         conn (get @registry session)]
     (if-let [h (and (get-in req [:headers "x-buzz-rpc"])
                     conn
                     (= (:owner conn) (browser-token req))
-                    (some #(get (:handlers (:instance %)) handler-id)
-                          (:mounted conn)))]
+                    (find-handler conn inst handler-id))]
       (try
-        (let [v (apply (:fn h) (if (:request h)
-                                 (cons (assoc req :buzz.core/connection session) args)
-                                 args))]
+        (let [v (binding [parts/*request* (assoc req :buzz.core/connection session)]
+                  (apply (:fn h) args))]
           (case (:reply h)
             ;; `(reply v resp)`, so the handler answered with both
             :response (let [[value resp] v]
@@ -241,18 +246,16 @@
 (defn- reload-all! [_ _ _ rev]
   (doseq [{:keys [registry] :as entry} (hub/entries)
           [session conn] @registry]
-    (let [rebuilt (mapv (fn [m] (assoc m :instance ((::instance (:spec m))))) (:mounted conn))]
-      (swap! registry assoc-in [session :mounted] rebuilt)
-      (when-let [lane (:lane conn)]
-        (swap! (:jobs lane) conj
-               (fn []
-                 ;; the slots may have changed shape, so this one always goes out
-                 (render-session! entry session (get @registry session)
-                                  (fn [ch {:keys [instance sent] :as m}]
-                                    (let [vals (slot-vals m)]
-                                      (reset! sent vals)
-                                      (event! ch ["reload" rev (:id instance) vals]))))))
-        (signal! lane)))))
+    (when-let [lane (:lane conn)]
+      (swap! (:jobs lane) conj
+             (fn []
+               ;; the browser code may have changed, so this one always goes out
+               (render-session! entry session (get @registry session)
+                                (fn [ch {:keys [el sent] :as m} req]
+                                  (let [tree (render-mount m req)]
+                                    (reset! sent tree)
+                                    (event! ch ["reload" rev el tree]))))))
+      (signal! lane))))
 
 ;; Keep idle EventSource connections open through proxies.
 (defonce ^:private heartbeat
@@ -325,10 +328,12 @@
               (at-path path)
               (str/replace (str \" reagami-route \") (str \" (reagami-url) \"))))})
 
-(defn- components-module [mounts path]
-  (let [insts (map #((::instance %)) mounts)
+;; A page serves the islands it has made. One made later is fetched when the
+;; browser first meets it.
+(defn- components-module [seen path]
+  (let [islands (select-keys (parts/all-islands) @seen)
         ;; Resolve parts per request so edits do not require recompiling callers.
-        parts (parts/parts-closure (mapcat :parts insts))]
+        parts (parts/parts-closure (mapcat :parts (vals islands)))]
     {:status 200
      :headers js-headers
      :body (str "import * as SQ from \"squint-cljs/core.js\";\n"
@@ -337,10 +342,11 @@
                             (str "const " (parts/js-name sym) " = " (:buzz/js m) ";\n")))
                 "export const registry = {\n"
                 (str/join ",\n"
-                          (map #(str "  " (pr-str (:id %)) ": {f: " (:js %)
-                                     ", init: " (:init %)
-                                     ", nlocals: " (:locals % 0) "}")
-                               insts))
+                          (map (fn [[id i]]
+                                 (str "  " (pr-str id) ": {f: " (:js i)
+                                      ", init: " (:init i)
+                                      ", nlocals: " (:locals i 0) "}"))
+                               (sort-by key islands)))
                 "\n};\n")}))
 
 ;; Disallow eval. Permit esm.sh scripts, source maps and style attributes.
@@ -355,12 +361,10 @@
        "base-uri 'none'"))
 
 ;; Render the initial HTML before a connection ID exists.
-(defn- first-paint [spec req]
-  (let [mount (build spec req)
-        inst  (:instance mount)
-        vals  (slot-vals mount)
-        locals (mapv atom (apply (:init-ssr inst) vals))]
-    (ssr/render (into [(:ssr inst)] (concat vals locals)))))
+(defn- first-paint [{:keys [ui] ::keys [seen]} req]
+  (binding [parts/*request* req
+            parts/*seen* seen]
+    (ssr/render ((if (var? ui) @ui ui)))))
 
 (defn- scripts [nonce path]
   (str "<script type=\"importmap\" nonce=\"" nonce "\">\n"
@@ -424,7 +428,8 @@
         base     {:registry registry :index index :spec spec}
         entry    (hub/register-handler!
                   (assoc base :mark! (fn [topics] (mark! base interval topics))))
-        mounts (mapv (fn [m] (assoc m ::instance (shared-instance (:ui m)))) mounts)
+        seen   (atom #{})
+        mounts (mapv #(assoc % ::seen seen) mounts)
         spec   (assoc spec :mounts mounts)
         path   (or path "")
         routes (cond-> {(str path "/")               :page
@@ -445,7 +450,7 @@
           :squint-core (library-module req squint-core)
           :reagami     (library-module req reagami-module)
           :rpc-module  (runtime-module "rpc.cljs" path)
-          :components (components-module mounts path)
+          :components (components-module seen path)
           :events     (events entry adapter req mounts (:on-close spec) interval)
           :rpc        (rpc entry req)
           nil))

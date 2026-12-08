@@ -1,7 +1,7 @@
 (ns buzz.whiteboard
   "A shared whiteboard. Everyone draws on the same board and sees everyone
   else's cursor, live."
-  (:require [buzz.core :as buzz :refer [client defui local-state request server server!]]
+  (:require [buzz.core :as buzz :refer [client local-state request server server!]]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [org.httpkit.server :as http]))
@@ -93,72 +93,73 @@
 
 ;;;; UI
 
-(defui board []
-  (let [done     (server (into [:g] (buzz/observe ink [])))
-        wip      (server (wip-lines (buzz/observe presence [])))
-        others   (server (other-cursors (buzz/observe presence [])
-                                        (buzz/connection (request))))
-        stats    (server {:here (count (buzz/observe presence []))
-                          :strokes (count (buzz/observe ink []))
-                          :msgs @msgs})
-        my-color (server (color-of (buzz/connection (request))))
-        drawing  (local-state false)
-        ;; pointer moves buffer here and flush once per animation frame:
-        ;; stroke points accumulate, a hover cursor only keeps the latest
-        buf       (local-state [])
-        cur       (local-state nil)
-        scheduled (local-state false)]
-    [:div.wb
-     [:div.bar
-      [:span "you draw in "]
-      [:svg {:width 14 :height 14} [:circle {:cx 7 :cy 7 :r 6 :fill my-color}]]
-      [:span.stats (:here stats) " here · " (:strokes stats) " strokes · "
-       (:msgs stats) " messages"]
-      [:button.clear {:on-click (fn [_] (server! (clear!)))} "clear"]]
-     [:svg#board
-      {:viewBox "0 0 900 560"
-       :on-pointerdown
-       (fn [e]
-         (let [r (.getBoundingClientRect (.-currentTarget e))
-               x (js/Math.round (* (- (.-clientX e) (.-left r)) (/ 900 (.-width r))))
-               y (js/Math.round (* (- (.-clientY e) (.-top r)) (/ 560 (.-height r))))]
-           (.setPointerCapture (.-currentTarget e) (.-pointerId e))
-           (reset! drawing true)
-           (server! (start! (request) (client [x y])))))
-       :on-pointermove
-       (fn [e]
-         (let [r (.getBoundingClientRect (.-currentTarget e))
-               x (js/Math.round (* (- (.-clientX e) (.-left r)) (/ 900 (.-width r))))
-               y (js/Math.round (* (- (.-clientY e) (.-top r)) (/ 560 (.-height r))))]
-           (if @drawing
-             (swap! buf conj [x y])
-             (reset! cur [x y]))
-           (when-not @scheduled
-             (reset! scheduled true)
-             (js/requestAnimationFrame
-              (fn [_]
-                (reset! scheduled false)
-                (let [ps @buf p @cur]
-                  (reset! buf [])
-                  (reset! cur nil)
-                  (cond (seq ps) (server! (draw! (request) (client ps)))
-                        p (server! (cursor! (request) (client p))))))))))
-       :on-pointerup
-       (fn [_]
-         (reset! drawing false)
-         (let [ps @buf]
-           (reset! buf [])
-           (server! (end! (request) (client ps)))))
-       ;; a tab switch or lost capture fires pointercancel instead of
-       ;; pointerup; without this the stroke in progress lingers
-       :on-pointercancel
-       (fn [_]
-         (reset! drawing false)
-         (let [ps @buf]
-           (reset! buf [])
-           (server! (end! (request) (client ps)))))}
-      done wip others]
-     [:p.credit [:a {:href "https://github.com/borkdude/buzz"} "Made with Buzz"]]]))
+(buzz/defn board []
+  (client
+    (let [done     (server (into [:g] (buzz/observe ink [])))
+          wip      (server (wip-lines (buzz/observe presence [])))
+          others   (server (other-cursors (buzz/observe presence [])
+                                          (buzz/connection (request))))
+          stats    (server {:here (count (buzz/observe presence []))
+                            :strokes (count (buzz/observe ink []))
+                            :msgs @msgs})
+          my-color (server (color-of (buzz/connection (request))))
+          drawing  (local-state false)
+          ;; pointer moves buffer here and flush once per animation frame:
+          ;; stroke points accumulate, a hover cursor only keeps the latest
+          buf       (local-state [])
+          cur       (local-state nil)
+          scheduled (local-state false)]
+      [:div.wb
+       [:div.bar
+        [:span "you draw in "]
+        [:svg {:width 14 :height 14} [:circle {:cx 7 :cy 7 :r 6 :fill my-color}]]
+        [:span.stats (:here stats) " here · " (:strokes stats) " strokes · "
+         (:msgs stats) " messages"]
+        [:button.clear {:on-click (fn [_] (server! (clear!)))} "clear"]]
+       [:svg#board
+        {:viewBox "0 0 900 560"
+         :on-pointerdown
+         (fn [e]
+           (let [r (.getBoundingClientRect (.-currentTarget e))
+                 x (js/Math.round (* (- (.-clientX e) (.-left r)) (/ 900 (.-width r))))
+                 y (js/Math.round (* (- (.-clientY e) (.-top r)) (/ 560 (.-height r))))]
+             (.setPointerCapture (.-currentTarget e) (.-pointerId e))
+             (reset! drawing true)
+             (server! (start! (request) (client [x y])))))
+         :on-pointermove
+         (fn [e]
+           (let [r (.getBoundingClientRect (.-currentTarget e))
+                 x (js/Math.round (* (- (.-clientX e) (.-left r)) (/ 900 (.-width r))))
+                 y (js/Math.round (* (- (.-clientY e) (.-top r)) (/ 560 (.-height r))))]
+             (if @drawing
+               (swap! buf conj [x y])
+               (reset! cur [x y]))
+             (when-not @scheduled
+               (reset! scheduled true)
+               (js/requestAnimationFrame
+                (fn [_]
+                  (reset! scheduled false)
+                  (let [ps @buf p @cur]
+                    (reset! buf [])
+                    (reset! cur nil)
+                    (cond (seq ps) (server! (draw! (request) (client ps)))
+                          p (server! (cursor! (request) (client p))))))))))
+         :on-pointerup
+         (fn [_]
+           (reset! drawing false)
+           (let [ps @buf]
+             (reset! buf [])
+             (server! (end! (request) (client ps)))))
+         ;; a tab switch or lost capture fires pointercancel instead of
+         ;; pointerup; without this the stroke in progress lingers
+         :on-pointercancel
+         (fn [_]
+           (reset! drawing false)
+           (let [ps @buf]
+             (reset! buf [])
+             (server! (end! (request) (client ps)))))}
+        done wip others]
+       [:p.credit [:a {:href "https://github.com/borkdude/buzz"} "Made with Buzz"]]])))
 
 (def ui
   (buzz/handler {:index (io/file (.toURI (io/resource "whiteboard.html")))

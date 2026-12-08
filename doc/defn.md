@@ -1,42 +1,45 @@
-# Functions
+# Client functions
 
-Use `buzz/defn` to define a function for the browser and the server. Squint
-compiles it for the browser. The first paint and server code call the function
-compiled on the JVM. The function can return Hiccup or any other value, and
-can call itself:
+Use `(client (defn ...))` at the top level to define a function for the
+browser. Squint compiles it for the browser. The first paint calls the
+function compiled on the JVM. The function can return Hiccup or any other
+value, and can call itself:
 
 ```clojure
-(buzz/defn node [r]
-  [:li (:label r)
-   [:button {:on-click (fn [_] (server! (bump! (client (:id r)))))} "!"]
-   (when (seq (:children r))
-     [:ul (for [c (:children r)] (node c))])])
+(client
+  (defn node [r]
+    [:li (:label r)
+     [:button {:on-click (fn [_] (server! (bump! (client (:id r)))))} "!"]
+     (when (seq (:children r))
+       [:ul (for [c (:children r)] (node c))])]))
 
-(defui viewer []
-  [:ul (node (server @tree))])
+(buzz/defn viewer []
+  (client
+    [:ul (node (server @tree))]))
 ```
 
-`defpart` is the former name of `buzz/defn`.
-
-A plain `defn` is not compiled for the browser. Calling one from `defui` fails
-in the browser with a ReferenceError.
+A plain `defn` is not compiled for the browser. Calling one from an island
+fails in the browser with a ReferenceError.
 
 ## Arguments
 
-A `buzz/defn` cannot contain `(server ...)` or `(local-state ...)`. Use these
-forms in `defui` and pass their results as arguments:
+A client function cannot contain `(server ...)` or `(local-state ...)`. Use
+these forms in the `client` form of a component and pass their results as
+arguments:
 
 ```clojure
-(buzz/defn row [item selected]
-  [:li {:class (when (= item @selected) "selected")
-        :on-click (fn [_] (reset! selected item))}
-   item])
+(client
+  (defn row [item selected]
+    [:li {:class (when (= item @selected) "selected")
+          :on-click (fn [_] (reset! selected item))}
+     item]))
 
-(defui shelf [store]
-  (let [items    (server @store)
-        selected (local-state nil)]
-    [:ul (for [item items]
-           (row item selected))]))
+(buzz/defn shelf [store]
+  (client
+    (let [items    (server @store)
+          selected (local-state nil)]
+      [:ul (for [item items]
+             (row item selected))])))
 ```
 
 `selected` is browser state. The function receives the atom as an argument and
@@ -44,21 +47,22 @@ can read or update it.
 
 ## Handlers
 
-A `buzz/defn` can contain `(server! ...)`. Wrap browser values in
-`(client ...)` when sending them to the server.
+A client function can contain `(server! ...)`. A browser local named in it is
+sent to the server. Wrap any other browser expression in `(client ...)`.
 
 Use `(buzz/request)` in a handler to access connection-scoped state:
 
 ```clojure
 (defonce carts (atom {}))
 
-(buzz/defn clear-button []
-  [:button
-   {:on-click (fn [_]
-                (server! (swap! carts assoc
-                                (buzz/connection (buzz/request))
-                                [])))}
-   "clear"])
+(client
+  (defn clear-button []
+    [:button
+     {:on-click (fn [_]
+                  (server! (swap! carts assoc
+                                  (buzz/connection (buzz/request))
+                                  [])))}
+     "clear"]))
 ```
 
 ## Browser and server branches
@@ -68,24 +72,26 @@ runs the `:cljs` branch. Server calls, including the first paint, run the
 `:clj` branch. A missing branch uses `:default`, or nil:
 
 ```clojure
-(buzz/defn parse-number [s]
-  (host :clj (Double/parseDouble s) :cljs (js/parseFloat s)))
+(client
+  (defn parse-number [s]
+    (host :clj (Double/parseDouble s) :cljs (js/parseFloat s))))
 ```
 
 A `:cljs` branch on its own makes a browser-only function:
 
 ```clojure
-(buzz/defn commit! [pending* k]
-  (host :cljs (fn [raw]
-                (let [v (js/parseFloat raw)]
-                  (when-not (js/isNaN v)
-                    (server! (save! (client k) (client v))))
-                  (swap! pending* dissoc k)))))
+(client
+  (defn commit! [pending* k]
+    (host :cljs (fn [raw]
+                  (let [v (js/parseFloat raw)]
+                    (when-not (js/isNaN v)
+                      (server! (save! (client k) (client v))))
+                    (swap! pending* dissoc k))))))
 ```
 
-`host` is valid in `defui` and `buzz/defn` bodies, including event handlers.
-It is refused inside `server` and `server!`. Outside `defui` and `buzz/defn`,
-it uses the `:clj` branch, with the same fallback.
+`host` is valid in `client` forms, including event handlers. It is refused
+inside `server` and `server!`. Outside `client`, it uses the `:clj` branch,
+with the same fallback.
 
 Use `host` for browser-only code in a `local-state` initial value. Initial
 values are also computed for the first paint.
@@ -103,10 +109,10 @@ Use `host` to select code for each runtime.
 
 ## Editing in the REPL
 
-Re-evaluate a `buzz/defn` in the REPL to hot-reload open pages.
+Re-evaluate a `client` form in the REPL to hot-reload open pages.
 
 ## Limitations
 
-- A `buzz/defn` takes one arity and a fixed number of arguments.
-- A `buzz/defn` can call only functions that are already defined. Mutual
+- A client function takes one arity and a fixed number of arguments.
+- A client function can call only functions that are already defined. Mutual
   recursion requires re-evaluating the first definition after both exist.

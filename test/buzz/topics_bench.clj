@@ -2,7 +2,7 @@
   "Compare write latency and render counts for whole-atom and per-user
   observations, using map lookups and simulated query work.
   Runs with `:render-interval-ms 0` so writes wait for rendering."
-  (:require [buzz.core :as buzz :refer [defui request server]]
+  (:require [buzz.core :as buzz :refer [client request server]]
             [cheshire.core :as json]
             [clojure.string :as str]
             [org.httpkit.server :as http]))
@@ -16,13 +16,15 @@
 ;; ---------------------------------------------------------------------------
 ;; Slot cost: a map lookup
 
-(defui wide-lookup []
-  [:p (server (do (swap! slot-runs inc)
-                  (get (buzz/observe state-source []) (user-of (request)))))])
+(buzz/defn wide-lookup []
+  (client
+    [:p (server (do (swap! slot-runs inc)
+                    (get (buzz/observe state-source []) (user-of (request)))))]))
 
-(defui narrow-lookup []
-  [:p (server (do (swap! slot-runs inc)
-                  (buzz/observe state-source [(user-of (request))])))])
+(buzz/defn narrow-lookup []
+  (client
+    [:p (server (do (swap! slot-runs inc)
+                    (buzz/observe state-source [(user-of (request))])))]))
 
 (defn- wide-lookup-spec []
   {:mounts [{:el "app" :ui #'wide-lookup}]
@@ -46,15 +48,17 @@
       (recur (inc i) (unchecked-add acc (unchecked-multiply acc 2654435761)))
       acc)))
 
-(defui wide-query []
-  [:p (server (do (swap! slot-runs inc)
-                  (churn (hash (user-of (request))) @work-n)
-                  (get (buzz/observe state-source []) (user-of (request)))))])
+(buzz/defn wide-query []
+  (client
+    [:p (server (do (swap! slot-runs inc)
+                    (churn (hash (user-of (request))) @work-n)
+                    (get (buzz/observe state-source []) (user-of (request)))))]))
 
-(defui narrow-query []
-  [:p (server (do (swap! slot-runs inc)
-                  (churn (hash (user-of (request))) @work-n)
-                  (buzz/observe state-source [(user-of (request))])))])
+(buzz/defn narrow-query []
+  (client
+    [:p (server (do (swap! slot-runs inc)
+                    (churn (hash (user-of (request))) @work-n)
+                    (buzz/observe state-source [(user-of (request))])))]))
 
 (defn- wide-query-spec []
   {:mounts [{:el "app" :ui #'wide-query}]

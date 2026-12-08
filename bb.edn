@@ -24,12 +24,10 @@
                        :extra-paths ["test"]
                        :requires ([buzz.topics-bench :as tb])
                        :task (tb/-main)}
-         split {:doc "Print what the splitter makes of the demo component"
-                :requires ([buzz.app :as app])
-                :task (let [inst (app/todo-app)]
-                        (println "id      " (:id inst))
-                        (println "js      " (:js inst))
-                        (println "slots   " (if (:request inst)
-                                              ((:slots inst) {})
-                                              ((:slots inst))))
-                        (println "handlers" (sort (keys (:handlers inst)))))}}}
+         split {:doc "Print what the splitter makes of the demo's islands"
+                :requires ([buzz.app] [buzz.impl.parts :as parts])
+                :task (doseq [[id island] (sort-by key (parts/all-islands))]
+                        (println "id    " id)
+                        (println "js    " (:js island))
+                        (println "init  " (:init island))
+                        (println "parts " (:parts island)))}}}

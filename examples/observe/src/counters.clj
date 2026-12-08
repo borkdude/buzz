@@ -1,7 +1,7 @@
 (ns counters
   "Two counter pages that observe separate keys in one atom.
   Prints the observed key and value on each render."
-  (:require [buzz.core :as buzz :refer [defui request server server!]]
+  (:require [buzz.core :as buzz :refer [client request server server!]]
             [clojure.string :as str]
             [org.httpkit.server :as http]))
 
@@ -18,15 +18,16 @@
     (prn :slot-ran k :value v)
     v))
 
-(defui panel []
-  [:div
-   [:h1 "page " (server (name (page-key (request))))]
-   [:p "count " (server (read-count (request)))]
-   [:p
-    [:button {:on-click (fn [_] (server! (swap! state update :a inc)))} "a + 1"]
-    " "
-    [:button {:on-click (fn [_] (server! (swap! state update :b inc)))} "b + 1"]]
-   [:p [:a {:href "/a"} "page a"] " " [:a {:href "/b"} "page b"]]])
+(buzz/defn panel []
+  (client
+    [:div
+     [:h1 "page " (server (name (page-key (request))))]
+     [:p "count " (server (read-count (request)))]
+     [:p
+      [:button {:on-click (fn [_] (server! (swap! state update :a inc)))} "a + 1"]
+      " "
+      [:button {:on-click (fn [_] (server! (swap! state update :b inc)))} "b + 1"]]
+     [:p [:a {:href "/a"} "page a"] " " [:a {:href "/b"} "page b"]]]))
 
 (def ^:private a-ui (buzz/handler {:title "a" :path "/a"
                                    :mounts [{:el "app" :ui #'panel}]}))

@@ -1,6 +1,6 @@
 (ns notes
   "Example note app with request-based authentication and per-user state."
-  (:require [buzz.core :as buzz :refer [client defui local-state reply server server!]]
+  (:require [buzz.core :as buzz :refer [client local-state reply server server!]]
             [clojure.string :as str]
             [org.httpkit.server :as http]))
 
@@ -95,42 +95,43 @@
     (swap! renders update who (fnil inc 0))
     {:who who :notes (buzz/observe by-user [who]) :runs (get @renders who 0)}))
 
-(defui board []
-  (let [draft (local-state "")
-        me    (server (mine (buzz/request)))]
-    [:div
-     [:h1 "notes for " (:who me)]
-     [:p (:runs me) " renders for this user"]
-     [:ul
-      (for [[i note] (map-indexed vector (:notes me))]
-        [:li {:key i}
-         note
-         [:button {:on-click (fn [_] (server! (let [u (whoami (buzz/request))
-                                                    n (client i)]
-                                                (swap! notes update u
-                                                       #(vec (concat (subvec % 0 n)
-                                                                     (subvec % (inc n))))))))}
-          "delete"]])]
-     [:input {:value @draft
-              :placeholder "a new note"
-              :on-input (fn [e] (reset! draft (.. e -target -value)))}]
-     [:button {:on-click (fn [_]
-                           (server! (swap! notes update (whoami (buzz/request))
-                                           conj (client @draft)))
-                           (reset! draft ""))}
-      "add"]
-     ;; Check the current role in the handler as well as during rendering.
-     (when (server (= :admin (role-of (whoami (buzz/request)))))
-       [:p [:a {:href "/admin"} "everyone's notes"] " "
-        [:button {:on-click (fn [_]
-                              (server! (do (admin! (role-of (whoami (buzz/request))))
-                                           (swap! notes update-vals
-                                                  #(conj % "remember the milk")))))}
-         "remind everyone"]])
-     [:p [:button {:on-click (^:async fn [_]
-                              (await (server! (reply :ok (sign-out! (token (buzz/request))))))
-                              (set! js/window.location "/signin"))}
-          "sign out"]]]))
+(buzz/defn board []
+  (client
+    (let [draft (local-state "")
+          me    (server (mine (buzz/request)))]
+      [:div
+       [:h1 "notes for " (:who me)]
+       [:p (:runs me) " renders for this user"]
+       [:ul
+        (for [[i note] (map-indexed vector (:notes me))]
+          [:li {:key i}
+           note
+           [:button {:on-click (fn [_] (server! (let [u (whoami (buzz/request))
+                                                      n (client i)]
+                                                  (swap! notes update u
+                                                         #(vec (concat (subvec % 0 n)
+                                                                       (subvec % (inc n))))))))}
+            "delete"]])]
+       [:input {:value @draft
+                :placeholder "a new note"
+                :on-input (fn [e] (reset! draft (.. e -target -value)))}]
+       [:button {:on-click (fn [_]
+                             (server! (swap! notes update (whoami (buzz/request))
+                                             conj (client @draft)))
+                             (reset! draft ""))}
+        "add"]
+       ;; Check the current role in the handler as well as during rendering.
+       (when (server (= :admin (role-of (whoami (buzz/request)))))
+         [:p [:a {:href "/admin"} "everyone's notes"] " "
+          [:button {:on-click (fn [_]
+                                (server! (do (admin! (role-of (whoami (buzz/request))))
+                                             (swap! notes update-vals
+                                                    #(conj % "remember the milk")))))}
+           "remind everyone"]])
+       [:p [:button {:on-click (^:async fn [_]
+                                (await (server! (reply :ok (sign-out! (token (buzz/request))))))
+                                (set! js/window.location "/signin"))}
+            "sign out"]]])))
 
 (def ^:private notes-ui
   (buzz/handler
@@ -138,24 +139,25 @@
     :mounts [{:el "app" :ui #'board}]}))
 
 ;; Route checks protect the page, event stream, and RPC endpoint.
-(defui doorbell []
-  (let [form (local-state {:who "" :pw "" :err nil})]
-    [:div
-     [:h1 "sign in"]
-     [:p [:input {:value (:who @form) :placeholder "alice or bob" :autofocus true
-                  :on-input (fn [e] (swap! form assoc :who (.. e -target -value)))}]]
-     [:p [:input {:type "password" :value (:pw @form) :placeholder "password"
-                  :on-input (fn [e] (swap! form assoc :pw (.. e -target -value)))}]]
-     ;; Wait for the Set-Cookie response before redirecting.
-     [:button {:on-click (^:async fn [_]
-                          (try
-                            (await (server! (reply :ok (sign-in! (client (:who @form))
-                                                                 (client (:pw @form))))))
-                            (set! js/window.location "/")
-                            (catch :default _
-                              (swap! form assoc :err "that is not a name and password I know"))))}
-      "sign in"]
-     (when (:err @form) [:p (:err @form)])]))
+(buzz/defn doorbell []
+  (client
+    (let [form (local-state {:who "" :pw "" :err nil})]
+      [:div
+       [:h1 "sign in"]
+       [:p [:input {:value (:who @form) :placeholder "alice or bob" :autofocus true
+                    :on-input (fn [e] (swap! form assoc :who (.. e -target -value)))}]]
+       [:p [:input {:type "password" :value (:pw @form) :placeholder "password"
+                    :on-input (fn [e] (swap! form assoc :pw (.. e -target -value)))}]]
+       ;; Wait for the Set-Cookie response before redirecting.
+       [:button {:on-click (^:async fn [_]
+                            (try
+                              (await (server! (reply :ok (sign-in! (client (:who @form))
+                                                                   (client (:pw @form))))))
+                              (set! js/window.location "/")
+                              (catch :default _
+                                (swap! form assoc :err "that is not a name and password I know"))))}
+        "sign in"]
+       (when (:err @form) [:p (:err @form)])])))
 
 (def ^:private signin-ui
   (buzz/handler {:title "sign in"
@@ -168,19 +170,20 @@
   (when (contains? users who)
     (swap! notes assoc who [])))
 
-(defui console []
-  [:div
-   [:h1 "everyone's notes"]
-   [:ul
-    ;; The empty key is the whole map, so this page sees every user's writes.
-    (for [row (server (mapv (fn [[who ns]] {:who who :notes (str/join ", " ns)})
-                            (sort (buzz/observe by-user []))))]
-      [:li {:key (:who row)}
-       [:strong (:who row)] " " (:notes row) " "
-       [:button {:on-click (fn [_] (server! (clear! (role-of (whoami (buzz/request)))
-                                                     (client (:who row)))))}
-        "clear"]])]
-   [:p [:a {:href "/"} "back"]]])
+(buzz/defn console []
+  (client
+    [:div
+     [:h1 "everyone's notes"]
+     [:ul
+      ;; The empty key is the whole map, so this page sees every user's writes.
+      (for [row (server (mapv (fn [[who ns]] {:who who :notes (str/join ", " ns)})
+                              (sort (buzz/observe by-user []))))]
+        [:li {:key (:who row)}
+         [:strong (:who row)] " " (:notes row) " "
+         [:button {:on-click (fn [_] (server! (clear! (role-of (whoami (buzz/request)))
+                                                       (client (:who row)))))}
+          "clear"]])]
+     [:p [:a {:href "/"} "back"]]]))
 
 (def ^:private admin-ui
   (buzz/handler {:title "everyone's notes"

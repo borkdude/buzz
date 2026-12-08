@@ -6,18 +6,6 @@
   (vary-meta (api/list-node (list* (api/token-node 'do) children))
              assoc :clj-kondo/lang lang))
 
-(defn component
-  [{:keys [node]}]
-  (let [[_ nm & more] (:children node)
-        [doc more] (if (some-> (first more) api/string-node?)
-                     [(first more) (rest more)]
-                     [nil more])
-        [argv & body] more]
-    {:node (api/list-node
-            (cond-> [(api/token-node 'defn) nm]
-              doc (conj doc)
-              true (conj argv (lang-do :cljs body))))}))
-
 (defn server
   [{:keys [node]}]
   {:node (lang-do :clj (rest (:children node)))})

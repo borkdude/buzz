@@ -1,6 +1,6 @@
 (ns buzz.handler-test
   (:require [babashka.fs :as fs]
-            [buzz.core :as handler :refer [defpart defui local-state observe reply request
+            [buzz.core :as handler :refer [client local-state observe reply request
                                            server server!]]
             [buzz.impl.hub :as hub]
             [buzz.source :as source]
@@ -11,7 +11,7 @@
             [clojure.test :refer [deftest is testing]]
             [org.httpkit.server :as http]))
 
-(defn- next-event
+(defn- next-frame
   "The next SSE frame. Headings, chunk sizes and heartbeats are not frames."
   [rdr]
   (loop []
@@ -19,6 +19,26 @@
       (if (str/starts-with? line "data: ")
         (json/parse-string (subs line 6))
         (recur)))))
+
+(defn- island-name
+  "The component an island id names: buzz.handler-test/panel#0 is panel."
+  [id]
+  (second (re-find #"/([^/#]+)#" id)))
+
+(defn- next-event
+  "The next SSE frame, with a tree that is one island reduced to the component
+  name and the slot values: [\"mount\" \"panel\" \"app\" [0 1]]."
+  [rdr]
+  (let [frame (next-frame rdr)
+        tree  (last frame)]
+    (if (and (sequential? tree) (= "buzz/island" (first tree)))
+      (let [[_ id _ vals] tree
+            nm (island-name id)]
+        (case (first frame)
+          "mount"  ["mount" nm (second frame) vals]
+          "patch"  ["patch" nm vals]
+          "reload" ["reload" (second frame) nm vals]))
+      frame)))
 
 (defn- silent?
   "Whether nothing arrives within `ms`. A frame that is never sent cannot be
@@ -80,8 +100,18 @@
 (defn- rpc
   "One POST to /rpc, the way the browser makes it, carrying the token the stream
   handed out. Returns [status body]."
-  [{:keys [port session token uri no-header] :or {uri "/rpc"}} handler-id args]
-  (let [payload (.getBytes (json/generate-string [session handler-id args]) "UTF-8")]
+  ([conn handler-id args] (rpc conn handler-id args nil))
+  ([{:keys [port session token uri no-header] :or {uri "/rpc"}} handler-id args named]
+  (let [;; "desk/0" names a handler of the island in component desk. A
+        ;; qualified id names a handler of a client function. `named` gives
+        ;; the instance and the handler as they are.
+        [_ nm n] (when handler-id (re-matches #"([^./]+)/(\d+)" handler-id))
+        island   (when nm (str "buzz.handler-test/" nm "#0"))
+        call     (cond
+                   named (into [session] (conj named args))
+                   nm    [session (str island "|#0") (str island "/" n) args]
+                   :else [session nil handler-id args])
+        payload  (.getBytes (json/generate-string call) "UTF-8")]
     (with-open [sock (java.net.Socket. "127.0.0.1" (int port))]
       (.setSoTimeout sock 5000)
       (doto (.getOutputStream sock)
@@ -99,17 +129,18 @@
         (.flush))
       (let [[head body] (str/split (slurp (.getInputStream sock)) #"\r\n\r\n" 2)
             status (second (str/split (first (str/split-lines head)) #" "))]
-        [(Integer/parseInt status) (or body "")]))))
+        [(Integer/parseInt status) (or body "")])))))
 
 ;; Two slots over a watched atom. Redefining this is the reload.
 (def ^:private panel-q (atom 0))
 (def ^:private panel-src (handler/atom-source panel-q))
 
-(defui panel []
-  [:p (server (observe panel-src [])) (server (inc (observe panel-src [])))])
+(handler/defn panel []
+  (client
+    [:p (server (observe panel-src [])) (server (inc (observe panel-src [])))]))
 
-(def ^:private two-slots '(defui panel [] [:p (server (observe panel-src [])) (server (inc (observe panel-src [])))]))
-(def ^:private one-slot '(defui panel [] [:p (server (observe panel-src []))]))
+(def ^:private two-slots '(handler/defn panel [] (client [:p (server (observe panel-src [])) (server (inc (observe panel-src [])))])))
+(def ^:private one-slot '(handler/defn panel [] (client [:p (server (observe panel-src []))])))
 
 (defn- redefine!
   "Re-evaluates a defui here, which is what a REPL does. The runner is in
@@ -155,8 +186,9 @@
 (def ^:private board-st (atom {:shown 0 :hidden 0}))
 (def ^:private board-src (handler/atom-source board-st))
 
-(defui board []
-  [:p (server (:shown (observe board-src [])))])
+(handler/defn board []
+  (client
+    [:p (server (:shown (observe board-src [])))]))
 
 (def ^:private board-spec
   {:title "board"
@@ -189,11 +221,12 @@
 ;; and the third fails.
 (def ^:private log (atom []))
 
-(defui desk []
-  [:p
-   [:button {:on-click (fn [_] (server! (swap! log conj :quiet)))} "quiet"]
-   [:button {:on-click (fn [_] (server! (reply (count @log))))} "ask"]
-   [:button {:on-click (fn [_] (server! (throw (ex-info "the database password" {}))))} "boom"]])
+(handler/defn desk []
+  (client
+    [:p
+     [:button {:on-click (fn [_] (server! (swap! log conj :quiet)))} "quiet"]
+     [:button {:on-click (fn [_] (server! (reply (count @log))))} "ask"]
+     [:button {:on-click (fn [_] (server! (throw (ex-info "the database password" {}))))} "boom"]]))
 
 (def ^:private desk-spec
   {:title "desk"
@@ -226,8 +259,9 @@
         (is (= 404 (first (rpc (assoc conn :session "made-up") "desk/0" []))))))))
 
 ;; No slots and no handlers. This one is only here to be rendered into a page.
-(defui greeting []
-  [:p "hello"])
+(handler/defn greeting []
+  (client
+    [:p "hello"]))
 
 (def ^:private page-spec
   {:title "a title"
@@ -334,11 +368,13 @@
 (def ^:private left-src (handler/atom-source left-n))
 (def ^:private right-src (handler/atom-source right-n))
 
-(defui left-tally []
-  [:p (server (observe left-src [])) [:button {:on-click (fn [_] (server! (swap! left-n inc)))} "+"]])
+(handler/defn left-tally []
+  (client
+    [:p (server (observe left-src [])) [:button {:on-click (fn [_] (server! (swap! left-n inc)))} "+"]]))
 
-(defui right-tally []
-  [:p (server (observe right-src [])) [:button {:on-click (fn [_] (server! (swap! right-n dec)))} "-"]])
+(handler/defn right-tally []
+  (client
+    [:p (server (observe right-src [])) [:button {:on-click (fn [_] (server! (swap! right-n dec)))} "-"]]))
 
 (def ^:private two-mounts-spec
   {:title "two"
@@ -374,8 +410,9 @@
 (def ^:private seen (atom {}))
 (def ^:private seen-src (handler/atom-source seen))
 
-(defui ticker []
-  [:p (server (observe shared-src [])) (server (or (observe seen-src [(handler/connection (request))]) 0))])
+(handler/defn ticker []
+  (client
+    [:p (server (observe shared-src [])) (server (or (observe seen-src [(handler/connection (request))]) 0))]))
 
 (def ^:private ticker-spec
   {:title "ticker"
@@ -417,8 +454,9 @@
             (Thread/sleep 10)
             (recur))))))
 
-(defui leaky []
-  [:p (server 0)])
+(handler/defn leaky []
+  (client
+    [:p (server 0)]))
 
 (def ^:private left-behind (atom nil))
 
@@ -446,17 +484,19 @@
       (testing "and the app is told which one ended"
         (is (until 3000 #(= session @left-behind)))))))
 
-(defpart badge [n]
-  [:em n])
+(client
+  (defn badge [n]
+    [:em n]))
 
 (def ^:private card-q (atom 0))
 (def ^:private card-src (handler/atom-source card-q))
 
-(defui card []
-  [:p (badge (server (observe card-src [])))])
+(handler/defn card []
+  (client
+    [:p (badge (server (observe card-src [])))]))
 
-(def ^:private louder-badge '(defpart badge [n] [:em n "!"]))
-(def ^:private plain-badge  '(defpart badge [n] [:em n]))
+(def ^:private louder-badge '(client (defn badge [n] [:em n "!"])))
+(def ^:private plain-badge  '(client (defn badge [n] [:em n])))
 
 (def ^:private card-spec
   {:title "card"
@@ -465,7 +505,7 @@
 (deftest editing-a-part-reloads-the-pages-that-show-it
   (reset! card-q 0)
   (with-connection card-spec
-    (fn [{:keys [rdr]}]
+    (fn [{:keys [rdr ui]}]
       (try
         (testing "the component passes its slot through the part"
           (is (= ["mount" "card" "app" [0]] (next-event rdr))))
@@ -478,19 +518,20 @@
             (is (= [0] vals))))
 
         (testing "the module contains the edited part"
-          (is (str/includes? (:body ((handler/handler card-spec) {:uri "/components.mjs"}))
-                             "\"!\"")))
+          (is (str/includes? (:body (ui {:uri "/components.mjs"})) "\"!\"")))
 
         (finally (redefine! plain-badge))))))
 
 (def ^:private steps (atom 0))
 (def ^:private steps-src (handler/atom-source steps))
 
-(defpart step-button [label]
-  [:button {:on-click (fn [_] (server! (swap! steps inc)))} label])
+(client
+  (defn step-button [label]
+    [:button {:on-click (fn [_] (server! (swap! steps inc)))} label]))
 
-(defui stepped-panel []
-  [:div (server (observe steps-src [])) (step-button "go")])
+(handler/defn stepped-panel []
+  (client
+    [:div (server (observe steps-src [])) (step-button "go")]))
 
 (def ^:private stepped-spec
   {:title "stepped"
@@ -499,12 +540,12 @@
 (deftest a-function-part-serves-and-answers-through-its-component
   (reset! steps 0)
   (with-connection stepped-spec
-    (fn [{:keys [rdr] :as conn}]
+    (fn [{:keys [rdr ui] :as conn}]
       (testing "the mount carries the component's slot"
         (is (= ["mount" "stepped-panel" "app" [0]] (next-event rdr))))
 
       (testing "the module defines the part the component calls"
-        (let [body (:body ((handler/handler stepped-spec) {:uri "/components.mjs"}))]
+        (let [body (:body (ui {:uri "/components.mjs"}))]
           (is (str/includes? body "const buzz_DOT_handler_test_SLASH_step_button = "))
           (is (str/includes? body "buzz_DOT_handler_test_SLASH_step_button("))))
 
@@ -519,13 +560,14 @@
 (defonce ^:private seen-conn (atom nil))
 (defonce ^:private closed (atom nil))
 
-(defui req-panel []
-  [:div
-   [:p (server (str (get-in (request) [:headers "x-user"])
-                    "/" (some? (handler/connection (request)))))]
-   [:button {:on-click (fn [_] (server! (reply (do (reset! seen-conn (handler/connection (request)))
-                                                   (get-in (request) [:headers "x-user"] "nobody")))))}
-    "who"]])
+(handler/defn req-panel []
+  (client
+    [:div
+     [:p (server (str (get-in (request) [:headers "x-user"])
+                      "/" (some? (handler/connection (request)))))]
+     [:button {:on-click (fn [_] (server! (reply (do (reset! seen-conn (handler/connection (request)))
+                                                     (get-in (request) [:headers "x-user"] "nobody")))))}
+      "who"]]))
 
 (def ^:private req-spec
   {:title "req"
@@ -554,39 +596,34 @@
 ;; A `:ui` mount names its component by var. Nothing closes over a
 ;; connection, so one instance serves them all, and the request keeps their
 ;; renders apart.
-(defui shared-ui []
-  [:p (server (get-in (request) [:headers "x-user"] "nobody"))])
+(handler/defn shared-ui []
+  (client
+    [:p (server (get-in (request) [:headers "x-user"] "nobody"))]))
 
 (def ^:private shared-spec
   {:title "shared"
    :mounts [{:el "app" :ui #'shared-ui}]})
 
 (def ^:private louder-shared
-  '(defui shared-ui [] [:p (server (get-in (request) [:headers "x-user"] "nobody")) "!"]))
+  '(handler/defn shared-ui [] (client [:p (server (get-in (request) [:headers "x-user"] "nobody")) "!"])))
 
 (def ^:private plain-shared
-  '(defui shared-ui [] [:p (server (get-in (request) [:headers "x-user"] "nobody"))]))
+  '(handler/defn shared-ui [] (client [:p (server (get-in (request) [:headers "x-user"] "nobody"))])))
 
-(deftest a-ui-var-names-one-instance-for-every-connection
+(deftest a-ui-var-renders-for-every-connection
   (with-connection shared-spec
-    (fn [{:keys [rdr session port ui]}]
+    (fn [{:keys [rdr port]}]
       (is (= ["mount" "shared-ui" "app" ["alice"]] (next-event rdr)))
       (let [bob (open-events port {"X-User" "bob"})]
         (try
           (testing "each connection renders from its own request"
             (is (= ["mount" "shared-ui" "app" ["bob"]] (next-event (:rdr bob)))))
 
-          (testing "through one shared instance"
-            (is (identical? (:instance (first (:mounted (get (registry-of ui) session))))
-                            (:instance (first (:mounted (get (registry-of ui) (:session bob))))))))
-
-          (testing "a reload builds the next instance, once, for both"
+          (testing "a reload reaches both"
             (try
               (redefine! louder-shared)
               (is (= "reload" (first (next-event rdr))))
               (is (= "reload" (first (next-event (:rdr bob)))))
-              (is (identical? (:instance (first (:mounted (get (registry-of ui) session))))
-                              (:instance (first (:mounted (get (registry-of ui) (:session bob)))))))
               (finally (redefine! plain-shared))))
 
           (finally (.close (:sock bob))))))))
@@ -597,9 +634,10 @@
 (def ^:private gauge-q (atom 0))
 (def ^:private gauge-src (handler/atom-source gauge-q))
 
-(defui gauge []
-  (let [seen (local-state 0)]
-    [:p (server (observe gauge-src [])) @seen]))
+(handler/defn gauge []
+  (client
+    (let [seen (local-state 0)]
+      [:p (server (observe gauge-src [])) @seen])))
 
 (def ^:private gauge-spec
   {:title "gauge"
@@ -644,12 +682,13 @@
           (is (str/includes? body "render")))))
 
     (testing "the components module imports what it needs"
-      (let [body (:body (ui {:uri "/components.mjs"}))]
+      (let [_    (ui {:uri "/"})
+            body (:body (ui {:uri "/components.mjs"}))]
         (is (str/includes? body "import * as SQ from \"squint-cljs/core.js\""))
         (is (str/includes? body "from \"/rpc.mjs\""))
 
         (testing "and holds one entry per component, named as the client reads it"
-          (is (str/includes? body "\"gauge\": {f: "))
+          (is (str/includes? body "\"buzz.handler-test/gauge#0\": {f: "))
           (is (str/includes? body ", init: "))
           (is (str/includes? body ", nlocals: 1}")))))
 
@@ -658,10 +697,11 @@
 
 ;; A slot reads the request that opened the stream, so the page mounts already
 ;; knowing who is looking at it.
-(defui greeter []
-  [:p (server (get-in (request) [:headers "x-user"] "nobody"))
-   [:button {:on-click (fn [_] (server! (reply (get-in (request) [:headers "x-user"] "nobody"))))}
-    "who am i"]])
+(handler/defn greeter []
+  (client
+    [:p (server (get-in (request) [:headers "x-user"] "nobody"))
+     [:button {:on-click (fn [_] (server! (reply (get-in (request) [:headers "x-user"] "nobody"))))}
+      "who am i"]]))
 
 (def ^:private greeter-spec
   {:title "greeter"
@@ -722,8 +762,8 @@
 
 ;; The page belongs to the handler, not to the library. Two of them in one
 ;; process used to share one global, so the second silently replaced the first.
-(defui doorway [] [:p "the doorway"])
-(defui parlour [] [:p "the parlour"])
+(handler/defn doorway [] (client [:p "the doorway"]))
+(handler/defn parlour [] (client [:p "the parlour"]))
 
 (def ^:private doorway-spec
   {:title "doorway" :mounts [{:el "door" :ui #'doorway}]})
@@ -745,7 +785,7 @@
       (is (str/includes? (page room) "<div id=\"room\"><p>the parlour</p></div>")))
 
     (testing "so does the module each browser imports"
-      (is (str/includes? (:body (door {:uri "/components.mjs"})) "\"doorway\": {f: "))
+      (is (str/includes? (:body (door {:uri "/components.mjs"})) "\"buzz.handler-test/doorway#0\": {f: "))
       (is (not (str/includes? (:body (door {:uri "/components.mjs"})) "parlour"))))
 
     (testing "the one built first is not the one that changed"
@@ -787,7 +827,7 @@
 
     (testing "and its own components, importing its own rpc module"
       (let [body (:body (door {:uri "/signin/components.mjs"}))]
-        (is (str/includes? body "\"doorway\": {f: "))
+        (is (str/includes? body "\"buzz.handler-test/doorway#0\": {f: "))
         (is (str/includes? body "from \"/signin/rpc.mjs\""))
         (is (not (str/includes? body "parlour")))))
 
@@ -797,11 +837,12 @@
 
 ;; `(reply v resp)` answers with a value and adds to the http response it
 ;; arrives in, which is how a handler sets a cookie.
-(defui gate []
-  [:div
-   [:button {:on-click (fn [_] (server! (reply :in {:headers {"Set-Cookie" "who=alice; HttpOnly"}})))} "in"]
-   [:button {:on-click (fn [_] (server! (reply :plain)))} "plain"]
-   [:button {:on-click (fn [_] (server! (reply :made {:status 201})))} "made"]])
+(handler/defn gate []
+  (client
+    [:div
+     [:button {:on-click (fn [_] (server! (reply :in {:headers {"Set-Cookie" "who=alice; HttpOnly"}})))} "in"]
+     [:button {:on-click (fn [_] (server! (reply :plain)))} "plain"]
+     [:button {:on-click (fn [_] (server! (reply :made {:status 201})))} "made"]]))
 
 (def ^:private gate-spec
   {:title "gate" :mounts [{:el "app" :ui #'gate}]})
@@ -809,7 +850,11 @@
 (defn- rpc-raw
   "The whole response, headers and all."
   [{:keys [port session token]} handler-id]
-  (let [payload (.getBytes (json/generate-string [session handler-id []]) "UTF-8")]
+  (let [[_ nm n] (re-matches #"([^./]+)/(\d+)" handler-id)
+        island   (str "buzz.handler-test/" nm "#0")
+        payload  (.getBytes (json/generate-string
+                             [session (str island "|#0") (str island "/" n) []])
+                            "UTF-8")]
     (with-open [sock (java.net.Socket. "127.0.0.1" (int port))]
       (.setSoTimeout sock 5000)
       (doto (.getOutputStream sock)
@@ -847,8 +892,9 @@
 ;; The stream is the one response plain Ring cannot make, so it is the whole
 ;; of what an adapter provides. A fake one drives a page with no server and no
 ;; socket, which is also what running Buzz on another server looks like.
-(defui faked []
-  [:p (server (observe shared-src []))])
+(handler/defn faked []
+  (client
+    [:p (server (observe shared-src []))]))
 
 (def ^:private faked-spec
   {:title "faked"
@@ -934,8 +980,9 @@
 (defonce ^:private pulse (atom 0))
 (def ^:private pulse-src (handler/atom-source pulse))
 
-(defui coalesced-ui []
-  [:p (server (observe pulse-src []))])
+(handler/defn coalesced-ui []
+  (client
+    [:p (server (observe pulse-src []))]))
 
 (deftest render-interval-collapses-a-burst
   (reset! pulse 0)
@@ -1007,8 +1054,9 @@
 (defn- explode-on-neg [n]
   (if (neg? n) (throw (ex-info "boom" {})) n))
 
-(defui flaky-ui []
-  [:p (server (explode-on-neg (observe flaky-src [])))])
+(handler/defn flaky-ui []
+  (client
+    [:p (server (explode-on-neg (observe flaky-src [])))]))
 
 (deftest render-interval-survives-a-throwing-slot
   (reset! flaky 0)
@@ -1046,8 +1094,9 @@
 (defn- guard [conn n]
   (if (@poisoned conn) (throw (ex-info "poisoned" {})) n))
 
-(defui isolated-ui []
-  [:p (server (guard (handler/connection (request)) (observe beat-src [])))])
+(handler/defn isolated-ui []
+  (client
+    [:p (server (guard (handler/connection (request)) (observe beat-src [])))]))
 
 (deftest a-throwing-connection-does-not-starve-the-others
   (reset! poisoned #{})
@@ -1106,15 +1155,17 @@
 
 (defn- ran! [req] (swap! slot-runs update (user-of req) (fnil inc 0)))
 
-(defui observed-notes []
-  [:ul (for [n (server (do (ran! (request))
-                           (observe ledger-source [(user-of (request))])))]
-         [:li n])])
+(handler/defn observed-notes []
+  (client
+    [:ul (for [n (server (do (ran! (request))
+                             (observe ledger-source [(user-of (request))])))]
+           [:li n])]))
 
-(defui coarse-notes []
-  [:ul (for [n (server (do (ran! (request))
-                           (get (observe ledger-source []) (user-of (request)))))]
-         [:li n])])
+(handler/defn coarse-notes []
+  (client
+    [:ul (for [n (server (do (ran! (request))
+                             (get (observe ledger-source []) (user-of (request)))))]
+           [:li n])]))
 
 (defn- ledger-subscriptions
   "Returns the subscribed keys of `ledger-source`."
@@ -1191,11 +1242,12 @@
 (def ^:private race-source (handler/atom-source race-state))
 (defonce ^:private race-armed (atom true))
 
-(defui racer []
-  [:p (server (let [v (observe race-source [:x])]
-                (when (compare-and-set! race-armed true false)
-                  (swap! race-state update :x inc))
-                v))])
+(handler/defn racer []
+  (client
+    [:p (server (let [v (observe race-source [:x])]
+                  (when (compare-and-set! race-armed true false)
+                    (swap! race-state update :x inc))
+                  v))]))
 
 (deftest a-change-during-the-first-render-is-not-lost
   (reset! race-state {:x 0})
@@ -1213,15 +1265,16 @@
 (defonce ^:private ways (atom {:direct 0 :thread 0 :future 0 :lazy 0}))
 (def ^:private ways-source (handler/atom-source ways))
 
-(defui reader-ways []
-  [:div
-   [:p (server @(future (observe ways-source [:future])))]
-   [:p (server (vec (map (fn [k] (observe ways-source [k])) [:lazy])))]
-   [:p (server (let [p (promise)]
-                 (.start (Thread. ^Runnable
-                                  (fn [] (deliver p (observe ways-source [:thread])))))
-                 @p))]
-   [:p (server (:direct @ways))]])
+(handler/defn reader-ways []
+  (client
+    [:div
+     [:p (server @(future (observe ways-source [:future])))]
+     [:p (server (vec (map (fn [k] (observe ways-source [k])) [:lazy])))]
+     [:p (server (let [p (promise)]
+                   (.start (Thread. ^Runnable
+                                    (fn [] (deliver p (observe ways-source [:thread])))))
+                   @p))]
+     [:p (server (:direct @ways))]]))
 
 (defn- registered-keys
   "Returns the source keys observed by connections to `ui`."
@@ -1350,8 +1403,9 @@
       (is (= 20 (count (lease-subs))))
       (is (until 3000 #(empty? (lease-subs)))))))
 
-(defui lease-page []
-  [:p (server (observe lease-source [:x]))])
+(handler/defn lease-page []
+  (client
+    [:p (server (observe lease-source [:x]))]))
 
 (deftest a-page-request-without-a-stream-does-not-leak-a-subscription
   (with-grace 200
@@ -1429,8 +1483,9 @@
 (defonce ^:private hangup (atom {:x 0}))
 (def ^:private hangup-source (handler/atom-source hangup))
 
-(defui hangup-page []
-  [:p (server (observe hangup-source [:x]))])
+(handler/defn hangup-page []
+  (client
+    [:p (server (observe hangup-source [:x]))]))
 
 (deftest a-write-does-not-hang-on-a-connection-that-just-went-away
   (reset! hangup {:x 0})
@@ -1462,8 +1517,9 @@
 
 (defonce ^:private closed-count (atom 0))
 
-(defui plain-page []
-  [:p (server (observe hangup-source [:x]))])
+(handler/defn plain-page []
+  (client
+    [:p (server (observe hangup-source [:x]))]))
 
 (deftest a-throwing-on-close-still-finishes-the-teardown
   (reset! closed-count 0)
@@ -1490,11 +1546,114 @@
         (is (str/includes? out "on-close blew up")))
       (finally (stop)))))
 
-(defui notepad []
-  (let [text (local-state "first words")]
-    [:p @text]))
+(handler/defn notepad []
+  (client
+    (let [text (local-state "first words")]
+      [:p @text])))
 
 (deftest the-first-paint-shows-a-locals-initial-value
   (let [ui (handler/handler {:title "notepad" :mounts [{:el "app" :ui #'notepad}]})
         body (:body (ui {:uri "/"}))]
     (is (str/includes? body "<p>first words</p>"))))
+
+;; The server part of a component runs per connection, so a handler made there
+;; keeps what that connection's render saw.
+(def ^:private signed (atom []))
+(def ^:private signed-src (handler/atom-source signed))
+
+(handler/defn guestbook []
+  (let [who (get-in (request) [:headers "x-user"] "nobody")]
+    [:main
+     [:h1 "guests " (count (observe signed-src []))]
+     (client
+       [:button {:on-click (fn [_] (server! (swap! signed conj who)))} "sign as " who])]))
+
+(def ^:private guestbook-spec
+  {:title "guestbook" :mounts [{:el "app" :ui #'guestbook}]})
+
+(deftest a-handler-keeps-the-server-locals-of-its-connection
+  (reset! signed [])
+  (with-connection guestbook-spec
+    (fn [{:keys [rdr port] :as alice}]
+      (testing "the tree is server Hiccup with the island marked in it"
+        (is (= ["mount" "app"
+                ["main" ["h1" "guests " 0]
+                 ["buzz/island" "buzz.handler-test/guestbook#0" "#0" ["alice"]]]]
+               (next-frame rdr))))
+
+      (let [bob (open-events port {"X-User" "bob"})]
+        (try
+          (next-frame (:rdr bob))
+
+          (testing "a handler runs the closure of its own connection"
+            (is (= 204 (first (rpc bob "guestbook/0" []))))
+            (is (= ["bob"] @signed)))
+
+          (testing "a change in the server part is a patch of the tree"
+            (is (= ["patch" "app"
+                    ["main" ["h1" "guests " 1]
+                     ["buzz/island" "buzz.handler-test/guestbook#0" "#0" ["alice"]]]]
+                   (next-frame rdr))))
+
+          (testing "the same handler id runs another closure for another connection"
+            (is (= 204 (first (rpc alice "guestbook/0" []))))
+            (is (= ["bob" "alice"] @signed)))
+
+          (finally (.close (:sock bob))))))))
+
+(def ^:private open-items (atom [1 2]))
+(def ^:private open-items-src (handler/atom-source open-items))
+
+(handler/defn checklist []
+  [:ul (for [id (observe open-items-src [])]
+         ^{:key id}
+         (client [:li {:on-click (fn [_] (server! (swap! open-items (fn [v] (vec (remove #{id} v))))))}
+                  id]))])
+
+(def ^:private checklist-spec
+  {:title "checklist" :mounts [{:el "app" :ui #'checklist}]})
+
+(defn- keyed-rpc
+  "One POST to /rpc for handler 0 of the checklist island with key `k`."
+  [conn k]
+  (let [island "buzz.handler-test/checklist#0"]
+    (rpc conn nil [] [(str island "|k" k) (str island "/0")])))
+
+(deftest a-keyed-island-answers-for-its-own-item
+  (reset! open-items [1 2])
+  (with-connection checklist-spec
+    (fn [{:keys [rdr] :as conn}]
+      (next-frame rdr)
+
+      (testing "the key picks the closure"
+        (is (= 204 (first (keyed-rpc conn 2))))
+        (is (= [1] @open-items)))
+
+      (testing "an instance that left the tree has no handler"
+        (next-frame rdr)
+        (is (= 404 (first (keyed-rpc conn 2))))
+        (is (= [1] @open-items))))))
+
+(def ^:private show-extra (atom false))
+(def ^:private show-extra-src (handler/atom-source show-extra))
+
+(handler/defn sometimes []
+  [:div (when (observe show-extra-src [])
+          (client [:p.extra "late"]))])
+
+(def ^:private sometimes-spec
+  {:title "sometimes" :mounts [{:el "app" :ui #'sometimes}]})
+
+(deftest the-module-holds-the-islands-the-page-has-made
+  (reset! show-extra false)
+  (with-connection sometimes-spec
+    (fn [{:keys [rdr ui]}]
+      (next-frame rdr)
+
+      (testing "an island not made yet is left out"
+        (is (not (str/includes? (:body (ui {:uri "/components.mjs"})) "sometimes#0"))))
+
+      (testing "and is served once a render made it"
+        (reset! show-extra true)
+        (next-frame rdr)
+        (is (str/includes? (:body (ui {:uri "/components.mjs"})) "sometimes#0"))))))
